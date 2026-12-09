@@ -359,8 +359,3 @@ endpoint, y las alternativas evaluadas no mejoran el resultado:
   reciente. `max_weight` limita esa concentración.
 - **Supuestos estáticos:** se asume que $\mu$ y $\Sigma$ son constantes en el
   tiempo y que los pesos se rebalancean a diario.
-- **Calidad de los datos:** con retornos de precio en lugar de retornos totales,
-  los activos que pagan dividendos aparecen con menos retorno y más riesgo del
-  real (ver [data_example/README.md](data_example/README.md)).
-- **Sin costos:** no se consideran costos de transacción, impuestos ni
-  restricciones de liquidez.
