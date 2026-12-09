@@ -1,4 +1,5 @@
-"""Optimización de portafolios: Markowitz (media-varianza) y Black-Litterman.
+"""Optimización de portafolios: Markowitz (media-varianza), Black-Litterman y
+CVaR (Rockafellar-Uryasev).
 
 Convenciones
 ------------
@@ -11,6 +12,9 @@ Convenciones
     * lista de tuplas: un ``(lo, hi)`` por activo, en el orden de ``mu``/``cov``.
     * ``None``: sin límites (permite cortos ilimitados).
   En todos los casos los pesos suman 1.
+- Las funciones de CVaR trabajan sobre escenarios: cada fila de ``returns`` es
+  un escenario y el CVaR queda en la frecuencia de los datos (diario), como
+  pérdida positiva.
 """
 
 from __future__ import annotations
@@ -20,7 +24,7 @@ from typing import Iterable, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import minimize
+from scipy.optimize import linprog, minimize
 
 TRADING_DAYS = 252
 
@@ -242,6 +246,152 @@ def efficient_frontier(
              "sharpe": p.sharpe, **p.weights.to_dict()}
         )
     return pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------------------
+# CVaR (Rockafellar-Uryasev)
+# ---------------------------------------------------------------------------
+@dataclass(repr=False)
+class CVaRPortfolio(Portfolio):
+    """Portafolio optimizado por CVaR. ``var`` y ``cvar`` son pérdidas positivas
+    en la frecuencia de los escenarios (diaria con los datos del proyecto)."""
+
+    var: float = np.nan
+    cvar: float = np.nan
+    confidence: float = 0.95
+
+    def __repr__(self) -> str:
+        return (
+            "CVaR" + super().__repr__()[:-1]
+            + f", var={self.var:.4f}, cvar={self.cvar:.4f}, confidence={self.confidence})"
+        )
+
+
+def scenario_cvar(returns: Union[pd.Series, np.ndarray], confidence: float = 0.95) -> float:
+    """CVaR de Rockafellar-Uryasev de una serie de retornos (pérdida positiva).
+
+    CVaR = min_a  a + E[max(L - a, 0)] / (1 - β),  con L = -r las pérdidas.
+    El mínimo se alcanza en a = VaR (cuantil β de las pérdidas). Es la medida
+    que optimizan ``min_cvar`` y ``efficient_cvar``; puede diferir levemente
+    de ``risk.cvar``, que promedia los retornos bajo un cuantil interpolado.
+    """
+    if not 0 < confidence < 1:
+        raise ValueError("confidence debe estar entre 0 y 1 (p. ej. 0.95)")
+    losses = -np.asarray(returns, dtype=float)
+    losses = losses[~np.isnan(losses)]
+    a = np.quantile(losses, confidence, method="inverted_cdf")
+    return float(a + np.maximum(losses - a, 0).mean() / (1 - confidence))
+
+
+def _cvar_lp(
+    returns: pd.DataFrame,
+    mu: pd.Series,
+    confidence: float,
+    bounds: Bounds,
+    objective: str,
+    max_cvar: Optional[float] = None,
+    target_return: Optional[float] = None,
+):
+    """Programa lineal de Rockafellar-Uryasev.
+
+    Variables: x = [w (N), a (1), u (T)], con a ≈ VaR y u_t el exceso de
+    pérdida sobre a en el escenario t.
+        u_t >= -r_t·w - a,  u_t >= 0
+        CVaR(w) = a + Σ u_t / ((1 - β) T)
+    """
+    if not 0 < confidence < 1:
+        raise ValueError("confidence debe estar entre 0 y 1 (p. ej. 0.95)")
+    R = returns.to_numpy()
+    T, N = R.shape
+    k = 1.0 / ((1 - confidence) * T)
+    cvar_row = np.r_[np.zeros(N), 1.0, np.full(T, k)]
+
+    A_ub = [np.c_[-R, -np.ones(T), -np.eye(T)]]
+    b_ub = [np.zeros(T)]
+    if max_cvar is not None:
+        A_ub.append(cvar_row[None])
+        b_ub.append([max_cvar])
+    if target_return is not None:
+        A_ub.append(np.r_[-mu.to_numpy(), 0.0, np.zeros(T)][None])
+        b_ub.append([-target_return])
+
+    if objective == "return":
+        c = np.r_[-mu.to_numpy(), 0.0, np.zeros(T)]
+    else:
+        c = cvar_row
+
+    res = linprog(
+        c,
+        A_ub=np.vstack(A_ub),
+        b_ub=np.concatenate(b_ub),
+        A_eq=np.r_[np.ones(N), 0.0, np.zeros(T)][None],
+        b_eq=[1.0],
+        bounds=_bounds(bounds, N) + [(None, None)] + [(0, None)] * T,
+        method="highs",
+    )
+    if res.status == 2:
+        raise RuntimeError("Problema inviable: no hay portafolio que cumpla las restricciones.")
+    if not res.success:
+        raise RuntimeError(f"La optimización no convergió: {res.message}")
+    return res.x[:N]
+
+
+def _make_cvar_portfolio(w, returns, mu, confidence, risk_free) -> CVaRPortfolio:
+    base = _make_portfolio(w, mu, covariance(returns), risk_free)
+    losses = -(returns.to_numpy() @ base.weights.to_numpy())
+    return CVaRPortfolio(
+        base.weights, base.expected_return, base.volatility, base.sharpe,
+        var=float(np.quantile(losses, confidence, method="inverted_cdf")),
+        cvar=scenario_cvar(-losses, confidence),
+        confidence=confidence,
+    )
+
+
+def _cvar_inputs(returns: pd.DataFrame, mu: Optional[pd.Series]):
+    returns = returns.dropna(how="any")
+    if mu is None:
+        mu = expected_returns(returns)
+    mu = mu.reindex(returns.columns)
+    if mu.isna().any():
+        raise ValueError("mu y returns deben contener los mismos activos")
+    return returns, mu
+
+
+def min_cvar(
+    returns: pd.DataFrame,
+    confidence: float = 0.95,
+    bounds: Bounds = (0, 1),
+    target_return: Optional[float] = None,
+    mu: Optional[pd.Series] = None,
+    risk_free: float = 0.0,
+) -> CVaRPortfolio:
+    """Portafolio de mínimo CVaR.
+
+    Con ``target_return`` (anualizado, en la escala de ``mu``) exige además un
+    retorno esperado mínimo. ``mu`` por defecto es ``expected_returns(returns)``.
+    """
+    returns, mu = _cvar_inputs(returns, mu)
+    w = _cvar_lp(returns, mu, confidence, bounds, "cvar", target_return=target_return)
+    return _make_cvar_portfolio(w, returns, mu, confidence, risk_free)
+
+
+def efficient_cvar(
+    returns: pd.DataFrame,
+    max_cvar: float,
+    confidence: float = 0.95,
+    bounds: Bounds = (0, 1),
+    mu: Optional[pd.Series] = None,
+    risk_free: float = 0.0,
+) -> CVaRPortfolio:
+    """Máximo retorno esperado sujeto a CVaR <= ``max_cvar``.
+
+    ``max_cvar`` es una pérdida positiva en la frecuencia de ``returns``
+    (p. ej. 0.016 = 1.6 % diario). Si es menor que el CVaR de ``min_cvar``,
+    el problema es inviable y lanza ``RuntimeError``.
+    """
+    returns, mu = _cvar_inputs(returns, mu)
+    w = _cvar_lp(returns, mu, confidence, bounds, "return", max_cvar=max_cvar)
+    return _make_cvar_portfolio(w, returns, mu, confidence, risk_free)
 
 
 # ---------------------------------------------------------------------------

@@ -8,7 +8,7 @@ API para optimizar portafolios a partir de series de retornos diarios.
 main.py              # Aplicación FastAPI (endpoints)
 src/
   api_util.py        # Validaciones de entrada del endpoint
-  optimizer.py       # Markowitz y Black-Litterman
+  optimizer.py       # Markowitz, Black-Litterman y CVaR (Rockafellar-Uryasev)
   risk.py            # Volatilidad, beta, VaR y CVaR
 tests/               # Tests (pytest)
 ```
@@ -73,6 +73,8 @@ no supere `risk_level`, con ningún activo por encima de `max_weight`.
 - **Modelo:** Markowitz (media-varianza).
 - **Restricciones:** los pesos suman 1, solo posiciones largas (sin cortos), cada peso ≤ `max_weight`, volatilidad anualizada ≤ `risk_level`.
 - **Estimadores:** retorno esperado = media aritmética histórica × 252; covarianza = covarianza muestral × 252.
+
+Detalle en [Metodología de optimización](#metodología-de-optimización).
 
 ### Request
 
@@ -248,3 +250,117 @@ Los errores responden `{"detail": ...}`.
 | 422 | `max_weight` × n° de activos < 1: no se puede invertir el 100 %. |
 | 422 | `risk_level` es menor que `min_achievable_volatility`. El mensaje indica ese mínimo. |
 | 422 | El optimizador no convergió. |
+
+## Metodología de optimización
+
+### 1. Estimación de insumos
+
+A partir del CSV se usan solo las fechas con dato en todos los activos
+($T$ observaciones diarias, $N$ activos). Sea $r_{t,i}$ el retorno del activo
+$i$ en el día $t$:
+
+- **Retorno esperado** de cada activo: media aritmética diaria, anualizada con
+  252 días hábiles.
+
+  $$\mu_i = 252 \cdot \frac{1}{T}\sum_{t=1}^{T} r_{t,i}$$
+
+- **Covarianza**: covarianza muestral diaria (con $T-1$ en el denominador),
+  anualizada.
+
+  $$\Sigma = 252 \cdot \widehat{\mathrm{Cov}}(r)$$
+
+  La volatilidad de cada activo es $\sigma_i = \sqrt{\Sigma_{ii}}$
+  (`asset_volatilities` en la respuesta).
+
+### 2. Problema de optimización
+
+El endpoint resuelve un problema de Markowitz (media-varianza): busca los pesos
+$w$ que **maximizan el retorno esperado** sin superar el riesgo permitido.
+
+$$
+\begin{aligned}
+\max_{w}\quad & w^\top \mu \
+\text{s.a.}\quad & \sqrt{w^\top \Sigma\, w} \le \texttt{risk\_level} \
+& \textstyle\sum_i w_i = 1 \
+& 0 \le w_i \le \texttt{max\_weight} \quad \forall i
+\end{aligned}
+$$
+
+- $w^\top \mu$ es el retorno esperado anual del portafolio.
+- $\sqrt{w^\top \Sigma w}$ es su volatilidad anual: la métrica de riesgo.
+- $w_i \ge 0$: solo posiciones largas, sin cortos ni apalancamiento.
+
+La solución es un punto de la **frontera eficiente**: no hay otro portafolio
+con las mismas restricciones que dé más retorno con igual o menor volatilidad.
+
+### 3. Verificación de factibilidad
+
+Antes de optimizar se comprueba que el problema tenga solución:
+
+1. **Pesos:** con $N$ activos y pesos que suman 1, se necesita
+   $\texttt{max\_weight} \cdot N \ge 1$.
+2. **Riesgo:** se calcula el portafolio de **mínima volatilidad** con los mismos
+   límites de peso,
+   $\min_w \; w^\top \Sigma w$ s.a. $\sum_i w_i = 1,\ 0 \le w_i \le \texttt{max\_weight}$.
+   Si su volatilidad es mayor que `risk_level`, ningún portafolio cumple la
+   restricción. Ese valor se informa como `min_achievable_volatility`.
+
+Si alguna falla, la API responde 422 en lugar de devolver un resultado
+inválido.
+
+### 4. Resolución numérica
+
+El problema se resuelve con **SLSQP** (programación cuadrática secuencial,
+`scipy.optimize.minimize`), que admite límites por variable y restricciones de
+igualdad y desigualdad. Se parte del portafolio de mínima volatilidad, que
+siempre cumple la restricción de riesgo. Al terminar, los pesos muy cercanos a
+cero se fijan en 0 y se renormalizan para que sumen exactamente 1.
+
+`risk_constraint_binding` indica si la solución usa todo el riesgo permitido.
+Es `false` cuando `risk_level` supera la volatilidad del portafolio de máximo
+retorno posible con esos límites de peso; en ese caso, subir `risk_level` no
+cambia el resultado.
+
+### 5. Métricas del resultado
+
+Sobre los pesos óptimos se reportan:
+
+- Retorno esperado y volatilidad anualizados, con los mismos $\mu$ y $\Sigma$.
+- **Sharpe** con tasa libre de riesgo 0: $w^\top\mu \,/\, \sqrt{w^\top\Sigma w}$.
+- **VaR y CVaR históricos diarios al 95 %**, calculados sobre la serie de
+  retornos diarios del portafolio, $r_{p,t} = \sum_i w_i\, r_{t,i}$ (pesos fijos):
+  - VaR: pérdida que no se superó en el 95 % de los días (cuantil 5 %, con signo positivo).
+  - CVaR: pérdida promedio en el 5 % de peores días.
+
+  Son informativos: no restringen la optimización.
+
+### 6. Por qué este enfoque
+
+Markowitz con volatilidad es el modelo que mejor calza con los insumos del
+endpoint, y las alternativas evaluadas no mejoran el resultado:
+
+- **Frente a Black-Litterman:** requiere pesos de mercado y views del
+  inversionista, que el endpoint no recibe. Está implementado en
+  [src/optimizer.py](src/optimizer.py) para cuando se disponga de ellos.
+- **Frente a la optimización de CVaR (Rockafellar-Uryasev):** es viable con
+  estos insumos, pero en una prueba con los datos de ejemplo llegó a un
+  portafolio casi igual (retorno 21.1 % vs 21.2 %, con el mismo CVaR) y fuera de
+  muestra ambos se degradaron igual. Además, al 95 % el CVaR depende de solo
+  ~25 días de la muestra, le afectan las caídas por pago de dividendo y haría
+  de `risk_level` un CVaR diario, menos intuitivo que una volatilidad anual.
+  Está implementado en [src/optimizer.py](src/optimizer.py) (`min_cvar`,
+  `efficient_cvar`) para uso futuro, pero no está habilitado en la API.
+
+### 7. Limitaciones
+
+- **Medias históricas:** el retorno esperado de cada activo es su promedio
+  pasado, muy sensible al período de la muestra. Markowitz amplifica ese error
+  y tiende a concentrar el portafolio en los activos con mejor desempeño
+  reciente. `max_weight` limita esa concentración.
+- **Supuestos estáticos:** se asume que $\mu$ y $\Sigma$ son constantes en el
+  tiempo y que los pesos se rebalancean a diario.
+- **Calidad de los datos:** con retornos de precio en lugar de retornos totales,
+  los activos que pagan dividendos aparecen con menos retorno y más riesgo del
+  real (ver [data_example/README.md](data_example/README.md)).
+- **Sin costos:** no se consideran costos de transacción, impuestos ni
+  restricciones de liquidez.
